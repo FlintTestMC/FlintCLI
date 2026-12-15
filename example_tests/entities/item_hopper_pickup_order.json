@@ -1,0 +1,91 @@
+{
+    "flintVersion": "1.0.0",
+    "name": "item_hopper_pickup_order",
+    "description": "When their support is removed, two dropped items fall into a hopper in spawn order, eight ticks apart.",
+    "tags": ["entity", "item", "hopper", "cooldown"],
+    "setup": {
+        "isolate": true,
+        "cleanup": { "region": [[-1, 0, -1], [3, 4, 3]] }
+    },
+    "timeline": [
+        {
+            "at": 0,
+            "do": "place_each",
+            "blocks": [
+                { "pos": [0, 0, 0], "block": { "id": "minecraft:hopper", "facing": "down" } },
+                { "pos": [0, 2, 0], "block": { "id": "minecraft:stone" } }
+            ]
+        },
+        {
+            "at": 1,
+            "do": "summon",
+            "entity_alias": "older_drop",
+            "entity_type": "minecraft:item",
+            "pos": [0.5, 3, 0.5],
+            "nbt": { "Item": "{count: 1, id: \"minecraft:cobblestone\"}", "PickupDelay": "32767s", "Motion": "[0.06, 0.0, 0.0]" }
+        },
+        {
+            "at": 3,
+            "do": "summon",
+            "entity_alias": "newer_drop",
+            "entity_type": "minecraft:item",
+            "pos": [0.5, 3, 0.5],
+            "nbt": { "Item": "{count: 1, id: \"minecraft:dirt\"}", "PickupDelay": "32767s", "Motion": "[0.06, 0.0, 0.0]" }
+        },
+        {
+            "at": 5,
+            "do": "assert",
+            "checks": [
+                { "entity_alias": "older_drop", "is": "minecraft:item", "pos": [0.63, 3, 0.5], "position_tolerance": 0.01 },
+                { "entity_alias": "newer_drop", "is": "minecraft:item", "pos": [0.60, 3, 0.5], "position_tolerance": 0.01 },
+                { "pos": [0, 0, 0], "is": { "id": "minecraft:hopper", "nbt": { "Items": [] } } }
+            ]
+        },
+        { "at": 5, "do": "remove", "pos": [0, 2, 0] },
+        {
+            "at": 6,
+            "do": "assert",
+            "checks": [
+                { "entity_alias": "older_drop", "is": "minecraft:item", "pos": [0.64, 2.96, 0.5], "position_tolerance": 0.01 },
+                { "entity_alias": "newer_drop", "is": "minecraft:item", "pos": [0.62, 2.96, 0.5], "position_tolerance": 0.01 }
+            ]
+        },
+        {
+            "at": 12,
+            "do": "assert",
+            "checks": [
+                { "entity_alias": "older_drop", "exists": false },
+                { "entity_alias": "newer_drop", "is": "minecraft:item" },
+                {
+                    "pos": [0, 0, 0],
+                    "is": {
+                        "id": "minecraft:hopper",
+                        "nbt": { "Items[0].id": "minecraft:cobblestone", "TransferCooldown": 8 }
+                    }
+                }
+            ]
+        },
+        {
+            "at": 19,
+            "do": "assert",
+            "checks": [
+                { "entity_alias": "newer_drop", "is": "minecraft:item" },
+                { "pos": [0, 0, 0], "is": { "id": "minecraft:hopper", "nbt": { "TransferCooldown": 1 } } }
+            ]
+        },
+        {
+            "at": 20,
+            "do": "assert",
+            "checks": [
+                { "entity_alias": "newer_drop", "exists": false },
+                {
+                    "pos": [0, 0, 0],
+                    "is": {
+                        "id": "minecraft:hopper",
+                        "nbt": { "Items[0].id": "minecraft:cobblestone", "Items[1].id": "minecraft:dirt" }
+                    }
+                }
+            ]
+        }
+    ]
+}

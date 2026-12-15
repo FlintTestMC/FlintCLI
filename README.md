@@ -12,7 +12,7 @@ A command-line tool for running [Flint](https://github.com/FlintTestMC/flint-cor
 ## Requirements
 
 - Rust nightly (the compatible version is pinned in `rust-toolchain.toml`)
-- Minecraft server 1.21.5+
+- Minecraft Java Edition 26.3 server
 - Bot needs operator permissions on the server
 
 ## Installation

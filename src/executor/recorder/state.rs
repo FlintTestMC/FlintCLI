@@ -361,8 +361,7 @@ impl RecorderState {
                 cleanup: Some(CleanupSpec {
                     region: cleanup_region,
                 }),
-                player: None,
-                world: Default::default(),
+                ..SetupSpec::default()
             }),
             timeline: timeline_entries,
             breakpoints: Vec::new(),

@@ -10,9 +10,9 @@ use flint_core::format;
 use flint_core::format::{format_number, print_concise_summary, print_test_summary};
 use flint_core::loader::TestLoader;
 use flint_core::results::AssertFailure;
-use flint_core::spatial::calculate_test_offsets_for_batch_default;
+use flint_core::spatial::{group_tests_for_execution, pair_tests_with_offsets};
 use flint_core::test_spec::{ActionType, TestSpec};
-use spatial_batch::{group_tests_by_world_config, split_tests_by_simulation_distance};
+use spatial_batch::split_tests_by_simulation_distance;
 use std::path::Path;
 use std::path::PathBuf;
 use std::time::Instant;
@@ -209,60 +209,62 @@ fn print_test_list(test_files: &[PathBuf]) {
 }
 
 fn print_dry_run(test_files: &[PathBuf]) {
-    let chunks: Vec<_> = test_files.chunks(CHUNK_SIZE).collect();
+    let batches: Vec<_> = test_files
+        .chunks(CHUNK_SIZE)
+        .flat_map(|chunk| {
+            let tests = chunk
+                .iter()
+                .filter_map(|test_file| match TestSpec::from_file(test_file, false) {
+                    Ok(test) => Some(test),
+                    Err(error) => {
+                        eprintln!(
+                            "{} Failed to load test {}: {}",
+                            "Error:".red().bold(),
+                            test_file.display(),
+                            error
+                        );
+                        None
+                    }
+                })
+                .collect();
+            group_tests_for_execution(tests)
+        })
+        .collect();
+    let test_count: usize = batches.iter().map(Vec::len).sum();
+    let batch_count = batches.len();
     println!(
-        "{} tests, {} {} (up to {} tests per batch)\n",
-        format_number(test_files.len()),
-        chunks.len(),
-        if chunks.len() == 1 {
-            "batch"
-        } else {
-            "batches"
-        },
-        CHUNK_SIZE
+        "{} tests in {} planned batches\n",
+        format_number(test_count),
+        batch_count
     );
-    for (chunk_idx, chunk) in chunks.iter().enumerate() {
-        if chunks.len() > 1 {
+    for (batch_idx, batch) in batches.into_iter().enumerate() {
+        println!(
+            "Batch {}/{} ({} tests)",
+            batch_idx + 1,
+            batch_count,
+            batch.len()
+        );
+        for (test, offset) in pair_tests_with_offsets(batch) {
+            let assertions = test
+                .timeline
+                .iter()
+                .filter(|entry| matches!(entry.action_type, ActionType::Assert { .. }))
+                .count();
+            let tags = if test.tags.is_empty() {
+                String::new()
+            } else {
+                format!(" [{}]", test.tags.join(", "))
+            };
             println!(
-                "Batch {}/{} ({} tests)",
-                chunk_idx + 1,
-                chunks.len(),
-                chunk.len()
+                "  {} ({}t, {}a, offset [{},{},{}]){}",
+                test.name,
+                test.max_tick(),
+                assertions,
+                offset[0],
+                offset[1],
+                offset[2],
+                tags.dimmed()
             );
-        }
-        for test_file in *chunk {
-            match TestSpec::from_file(test_file, false) {
-                Ok(test) => {
-                    let offset =
-                        calculate_test_offsets_for_batch_default(std::slice::from_ref(&test))[0];
-                    let assertions = test
-                        .timeline
-                        .iter()
-                        .filter(|entry| matches!(entry.action_type, ActionType::Assert { .. }))
-                        .count();
-                    let tags = if test.tags.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" [{}]", test.tags.join(", "))
-                    };
-                    println!(
-                        "  {} ({}t, {}a, offset [{},{},{}]){}",
-                        test.name,
-                        test.max_tick(),
-                        assertions,
-                        offset[0],
-                        offset[1],
-                        offset[2],
-                        tags.dimmed()
-                    );
-                }
-                Err(error) => eprintln!(
-                    "{} Failed to load test {}: {}",
-                    "Error:".red().bold(),
-                    test_file.display(),
-                    error
-                ),
-            }
         }
     }
 }
@@ -397,15 +399,11 @@ fn main() -> Result<()> {
 
     if verbose {
         println!(
-            "{} Running {} tests in {} chunk(s) of up to {}",
+            "{} Running {} tests in {} chunk(s) of up to {}\n",
             "→".blue().bold(),
             total_tests,
             total_chunks,
             CHUNK_SIZE
-        );
-        println!(
-            "  Each chunk is laid out from cleanup regions with {} block padding\n",
-            8
         );
     } else {
         eprintln!("Running {} tests...", format_number(total_tests));
@@ -421,63 +419,42 @@ fn main() -> Result<()> {
             print_chunk_header(chunk_idx, total_chunks, chunk.len());
         }
 
-        let mut tests_with_offsets = Vec::new();
         let mut chunk_specs = Vec::with_capacity(chunk.len());
         for (test, test_file) in chunk.iter() {
             test_specs_map.insert(test.name.clone(), (test.clone(), test_file.clone()));
             chunk_specs.push(test.clone());
         }
 
-        let config_batches = group_tests_by_world_config(chunk_specs);
-        let sim_batches: Vec<_> = config_batches
+        let batches: Vec<_> = group_tests_for_execution(chunk_specs)
             .into_iter()
             .flat_map(|tests| split_tests_by_simulation_distance(tests, effective_chunk_distance))
             .collect();
 
-        if verbose && sim_batches.len() > 1 {
-            println!(
-                "  {} Split into {} parallel batch(es) for simulation-distance={}\n",
-                "→".blue(),
-                sim_batches.len(),
-                effective_chunk_distance
-            );
-        }
-
-        for (sim_batch_idx, sim_batch) in sim_batches.iter().enumerate() {
-            if verbose && sim_batches.len() > 1 {
+        let batch_count = batches.len();
+        for (batch_idx, batch) in batches.into_iter().enumerate() {
+            if verbose && batch_count > 1 {
                 println!(
-                    "  {} Simulation batch {}/{} ({} tests)",
+                    "  {} Batch {}/{} ({} tests)",
                     "→".blue(),
-                    sim_batch_idx + 1,
-                    sim_batches.len(),
-                    sim_batch.len()
+                    batch_idx + 1,
+                    batch_count,
+                    batch.len()
                 );
             }
 
             executor.bot.reset_to_test_origin()?;
-            let offsets = calculate_test_offsets_for_batch_default(sim_batch);
-            let bot_position = executor.bot.get_position()?;
-            tests_with_offsets.clear();
-            for (test_index, (test, offset)) in sim_batch.iter().cloned().zip(offsets).enumerate() {
-                let offset = [
-                    offset[0] + bot_position[0],
-                    offset[1],
-                    offset[2] + bot_position[2],
-                ];
-                if verbose {
+            let tests_with_offsets = pair_tests_with_offsets(batch);
+            if verbose {
+                for (test_index, (_, offset)) in tests_with_offsets.iter().enumerate() {
                     println!(
                         "  {} Test {} (offset: [{}, {}, {}])",
                         "→".blue(),
-                        format!("[{}/{}]", test_index + 1, sim_batch.len()).dimmed(),
+                        format!("[{}/{}]", test_index + 1, tests_with_offsets.len()).dimmed(),
                         offset[0],
                         offset[1],
                         offset[2]
                     );
                 }
-                tests_with_offsets.push((test, offset));
-            }
-
-            if verbose {
                 println!();
             }
 

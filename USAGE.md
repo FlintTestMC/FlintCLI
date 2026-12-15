@@ -51,6 +51,17 @@ flintmc example_tests/ -s localhost:25565 -r
 flintmc -s localhost:25565 -t redstone -t pistons
 ```
 
+### Position-sensitive and tick-order tests
+
+Set `setup.center` to `true` for a test that uses exact Overworld coordinates. FlintMC runs it alone and maps test `[0, 0, 0]` to world `[0, 0, 0]`. This also applies to its cleanup region, which FlintMC clears before and after the test. Use a dedicated test world.
+
+Set `setup.isolate` to `true` for a test that needs its own tick batch with the usual spatial offset. Both settings default to `false` and work in interactive mode.
+
+```bash
+flintmc example_tests/redstone/redstone_dust_update_order.json -s localhost:25565
+flintmc example_tests/entities/item_hopper_pickup_order.json -s localhost:25565
+```
+
 ## Output modes
 
 ### Default (concise)
@@ -333,7 +344,7 @@ Tests are JSON files:
 
 `setup.cleanup.region` defines the area cleared before and after the test. Optional but recommended to avoid test interference.
 
-`setup.world` controls global server state for a test. When omitted, FlintCLI uses the values shown above. Boolean, integer, and string gamerule values are supported. Tests with the same resolved world configuration run together in parallel; tests with different configurations run in separate sequential batches.
+`setup.world` controls global server state for a test. When omitted, FlintCLI uses the values shown above. Boolean, integer, and string gamerule values are supported. Tests with the same resolved world configuration run together in parallel. FlintMC restores the server's previous values for any gamerules changed by a batch before the next batch starts.
 
 `breakpoints` lists ticks where execution pauses for inspection. Optional.
 

@@ -2,12 +2,11 @@
 
 use anyhow::Result;
 use flint_core::loader::TestLoader;
-use flint_core::spatial::pair_tests_with_offsets;
+use flint_core::spatial::{group_tests_for_execution, pair_tests_with_offsets};
 use flint_core::test_spec::TestSpec;
 use std::path::PathBuf;
 
 use super::{DEFAULT_TESTS_DIR, TestExecutor, recorder, tick};
-use crate::spatial_batch::group_tests_by_world_config;
 
 /// Parse command parts from a chat message
 /// Returns (command, args) if a valid command was found
@@ -206,7 +205,7 @@ impl TestExecutor {
     fn run_test_groups(&mut self, specs: Vec<TestSpec>) -> Result<(usize, usize)> {
         let mut passed = 0;
         let mut failed = 0;
-        for group in group_tests_by_world_config(specs) {
+        for group in group_tests_for_execution(specs) {
             let tests_with_offsets = pair_tests_with_offsets(group);
             let output = self.run_tests_parallel(&tests_with_offsets, false)?;
             passed += output.results.iter().filter(|r| r.success).count();

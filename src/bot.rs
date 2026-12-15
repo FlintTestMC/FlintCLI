@@ -301,7 +301,6 @@ impl TestBot {
                 .clone()
         };
         let mut updates = client.get_update_broadcaster();
-        self.send_command("execute in minecraft:overworld run setblock 0 63 0 minecraft:bedrock")?;
         self.send_command("execute in minecraft:overworld run tp flintmc_testbot 0.5 64 0.5 0 0")?;
         self.keep_airborne()?;
         self.wait_until("Overworld test origin", || {
@@ -581,8 +580,11 @@ impl TestBot {
         game_mode: GameMode,
     ) -> Result<()> {
         let mut active = self.active_player.lock();
+        // The physical player can pick up items while the server is ticking.
+        let unsynced = self.unsynced_slots(slots)?;
         if active.owner == Some(owner)
             && active.slots == *slots
+            && unsynced.is_empty()
             && active.selected_hotbar == Some(selected_hotbar)
             && active.position == position
             && active.rotation == rotation
@@ -592,9 +594,9 @@ impl TestBot {
         }
 
         for slot in all_player_slots() {
-            let current = active.slots.get(&slot);
             let desired = slots.get(&slot);
-            if active.owner.is_none() || current != desired {
+            // The observed slots check item types and counts. Keep the requested item data too.
+            if active.slots.get(&slot) != desired || unsynced.contains(&slot) {
                 self.send_command(&item_replace_command(slot, desired))?;
             }
         }
@@ -655,20 +657,24 @@ impl TestBot {
 
     pub fn wait_for_inventory(&self, slots: &HashMap<PlayerSlot, Item>) -> Result<()> {
         self.wait_until("inventory synchronization", || {
-            let Ok(client_guard) = self.get_client() else {
-                return false;
-            };
-            let Some(client) = client_guard.as_ref() else {
-                return false;
-            };
-            let Ok(menu) = client.menu() else {
-                return false;
-            };
-            let Some(player) = menu.try_as_player() else {
-                return false;
-            };
+            self.unsynced_slots(slots)
+                .is_ok_and(|slots| slots.is_empty())
+        })
+    }
 
-            all_player_slots().into_iter().all(|slot| {
+    fn unsynced_slots(&self, slots: &HashMap<PlayerSlot, Item>) -> Result<Vec<PlayerSlot>> {
+        let client_guard = self.get_client()?;
+        let client = client_guard
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("Bot not initialized"))?;
+        let inventory = client.component::<azalea::entity::inventory::Inventory>()?;
+        let player = inventory
+            .inventory_menu
+            .try_as_player()
+            .ok_or_else(|| anyhow::anyhow!("Bot does not have a player inventory"))?;
+        Ok(all_player_slots()
+            .into_iter()
+            .filter(|&slot| {
                 let actual = match slot {
                     PlayerSlot::Hotbar1 => &player.inventory[27],
                     PlayerSlot::Hotbar2 => &player.inventory[28],
@@ -687,13 +693,13 @@ impl TestBot {
                 };
                 match slots.get(&slot) {
                     Some(expected) => {
-                        actual.kind().to_str() == normalized_item_id(&expected.id)
-                            && actual.count() == i32::from(expected.count)
+                        actual.kind().to_str() != normalized_item_id(&expected.id)
+                            || actual.count() != i32::from(expected.count)
                     }
-                    None => actual.is_empty(),
+                    None => !actual.is_empty(),
                 }
             })
-        })
+            .collect())
     }
 
     pub(crate) fn wait_until(
@@ -746,7 +752,7 @@ impl TestBot {
             let Some(state) = block_state else {
                 return Ok(None);
             };
-            let block = Box::<dyn azalea::block::BlockTrait>::from(state);
+            let block = state.to_trait();
             let mut props: Vec<String> = block
                 .property_map()
                 .into_iter()

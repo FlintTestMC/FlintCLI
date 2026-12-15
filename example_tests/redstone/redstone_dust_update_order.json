@@ -1,0 +1,100 @@
+{
+    "flintVersion": "1.0.0",
+    "name": "redstone_dust_update_order",
+    "description": "Identical redstone circuits at [0, 0, 0] and [0, 0, 3] trigger their droppers in opposite orders.",
+    "tags": ["redstone", "update-order"],
+    "setup": {
+        "center": true,
+        "cleanup": { "region": [[-2, -2, -1], [2, 0, 7]] }
+    },
+    "timeline": [
+        { "at": 0, "do": "fill", "region": [[-1, -1, 0], [1, -1, 0]], "with": { "id": "minecraft:stone" } },
+        { "at": 0, "do": "fill", "region": [[-1, -1, 3], [1, -1, 3]], "with": { "id": "minecraft:stone" } },
+        {
+            "at": 0,
+            "do": "place_each",
+            "blocks": [
+                { "pos": [0, -2, 0], "block": { "id": "minecraft:chest" } },
+                {
+                    "pos": [-1, -2, 0],
+                    "block": {
+                        "id": "minecraft:dropper",
+                        "facing": "east",
+                        "nbt": { "Items": "[{Slot: 0b, count: 1, id: \"minecraft:cobblestone\"}]" }
+                    }
+                },
+                {
+                    "pos": [1, -2, 0],
+                    "block": {
+                        "id": "minecraft:dropper",
+                        "facing": "west",
+                        "nbt": { "Items": "[{Slot: 0b, count: 1, id: \"minecraft:dirt\"}]" }
+                    }
+                },
+                { "pos": [-1, 0, 0], "block": { "id": "minecraft:redstone_wire" } },
+                { "pos": [0, 0, 0], "block": { "id": "minecraft:redstone_wire" } },
+                { "pos": [1, 0, 0], "block": { "id": "minecraft:redstone_wire" } },
+                { "pos": [0, -2, 3], "block": { "id": "minecraft:chest" } },
+                {
+                    "pos": [-1, -2, 3],
+                    "block": {
+                        "id": "minecraft:dropper",
+                        "facing": "east",
+                        "nbt": { "Items": "[{Slot: 0b, count: 1, id: \"minecraft:cobblestone\"}]" }
+                    }
+                },
+                {
+                    "pos": [1, -2, 3],
+                    "block": {
+                        "id": "minecraft:dropper",
+                        "facing": "west",
+                        "nbt": { "Items": "[{Slot: 0b, count: 1, id: \"minecraft:dirt\"}]" }
+                    }
+                },
+                { "pos": [-1, 0, 3], "block": { "id": "minecraft:redstone_wire" } },
+                { "pos": [0, 0, 3], "block": { "id": "minecraft:redstone_wire" } },
+                { "pos": [1, 0, 3], "block": { "id": "minecraft:redstone_wire" } }
+            ]
+        },
+        {
+            "at": 1,
+            "do": "place_each",
+            "blocks": [
+                { "pos": [0, 0, -1], "block": { "id": "minecraft:redstone_block" } },
+                { "pos": [0, 0, 2], "block": { "id": "minecraft:redstone_block" } }
+            ]
+        },
+        {
+            "at": 2,
+            "do": "assert",
+            "checks": [
+                { "pos": [-1, 0, 0], "is": { "id": "minecraft:redstone_wire", "power": 14 } },
+                { "pos": [0, 0, 0], "is": { "id": "minecraft:redstone_wire", "power": 15 } },
+                { "pos": [1, 0, 0], "is": { "id": "minecraft:redstone_wire", "power": 14 } },
+                { "pos": [-1, 0, 3], "is": { "id": "minecraft:redstone_wire", "power": 14 } },
+                { "pos": [0, 0, 3], "is": { "id": "minecraft:redstone_wire", "power": 15 } },
+                { "pos": [1, 0, 3], "is": { "id": "minecraft:redstone_wire", "power": 14 } }
+            ]
+        },
+        {
+            "at": 6,
+            "do": "assert",
+            "checks": [
+                {
+                    "pos": [0, -2, 0],
+                    "is": {
+                        "id": "minecraft:chest",
+                        "nbt": { "Items[0].id": "minecraft:dirt", "Items[1].id": "minecraft:cobblestone" }
+                    }
+                },
+                {
+                    "pos": [0, -2, 3],
+                    "is": {
+                        "id": "minecraft:chest",
+                        "nbt": { "Items[0].id": "minecraft:cobblestone", "Items[1].id": "minecraft:dirt" }
+                    }
+                }
+            ]
+        }
+    ]
+}
