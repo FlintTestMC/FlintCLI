@@ -1,5 +1,6 @@
 mod bot;
 mod executor;
+mod report;
 mod spatial_batch;
 
 use anyhow::{Context, Result};
@@ -9,10 +10,10 @@ use colored::Colorize;
 use flint_core::format;
 use flint_core::format::{format_number, print_concise_summary, print_test_summary};
 use flint_core::loader::TestLoader;
-use flint_core::results::AssertFailure;
 use flint_core::spatial::{group_tests_for_execution, pair_tests_with_offsets};
 use flint_core::test_spec::{ActionType, TestSpec};
 use spatial_batch::split_tests_by_simulation_distance;
+use std::collections::HashMap;
 use std::path::Path;
 use std::path::PathBuf;
 use std::time::Instant;
@@ -410,18 +411,20 @@ fn main() -> Result<()> {
     }
 
     let start_time = Instant::now();
-    let mut all_results = Vec::new();
-    let mut all_failures: Vec<(String, AssertFailure)> = Vec::new();
-    let mut test_specs_map = std::collections::HashMap::new();
+    let mut report = report::Report::new();
 
-    for (chunk_idx, chunk) in chunks.iter().enumerate() {
+    'chunks: for (chunk_idx, chunk) in chunks.iter().enumerate() {
         if verbose {
             print_chunk_header(chunk_idx, total_chunks, chunk.len());
         }
 
         let mut chunk_specs = Vec::with_capacity(chunk.len());
+        let mut sources: HashMap<_, Vec<_>> = HashMap::new();
         for (test, test_file) in chunk.iter() {
-            test_specs_map.insert(test.name.clone(), (test.clone(), test_file.clone()));
+            sources
+                .entry(test.name.as_str())
+                .or_default()
+                .push((test.world_config(), test_file));
             chunk_specs.push(test.clone());
         }
 
@@ -458,19 +461,23 @@ fn main() -> Result<()> {
                 println!();
             }
 
-            let output =
+            let results =
                 executor.run_tests_parallel(&tests_with_offsets, args.break_after_setup)?;
-
-            all_results.extend(output.results);
-            all_failures.extend(output.failures);
-
-            if args.fail_fast && !all_failures.is_empty() {
-                break;
+            let failed = results.iter().any(|result| !result.success);
+            for ((spec, _), result) in tests_with_offsets.iter().zip(results) {
+                // Batching preserves the order of tests within a name and world configuration.
+                let candidates = sources.get_mut(spec.name.as_str()).unwrap();
+                let index = candidates
+                    .iter()
+                    .position(|(world, _)| *world == spec.world_config())
+                    .unwrap();
+                let (_, path) = candidates.remove(index);
+                report.add(result, spec, path)?;
             }
-        }
 
-        if args.fail_fast && !all_failures.is_empty() {
-            break;
+            if args.fail_fast && failed {
+                break 'chunks;
+            }
         }
 
         if verbose && chunk_idx + 1 < total_chunks {
@@ -485,43 +492,30 @@ fn main() -> Result<()> {
     }
 
     let elapsed = start_time.elapsed();
+    report.write(Path::new("log"), elapsed)?;
+    eprintln!("Test reports written to log/flint_report.md and log/flint_summary.json");
 
     match args.format {
         OutputFormat::Pretty => {
             if verbose {
-                print_test_summary(&all_results, SEPARATOR_WIDTH);
+                print_test_summary(&report.results, SEPARATOR_WIDTH);
             } else {
-                print_concise_summary(&all_results, elapsed);
+                print_concise_summary(&report.results, elapsed);
+            }
+            for (name, url) in report.failure_links() {
+                println!(
+                    "[{}] Open in FlintViz: {}",
+                    name.bold(),
+                    url.underline().blue()
+                );
             }
         }
-        OutputFormat::Json => format::print_json(&all_results, elapsed),
-        OutputFormat::Tap => format::print_tap(&all_results),
-        OutputFormat::Junit => format::print_junit(&all_results, elapsed),
+        OutputFormat::Json => format::print_json(&report.results, elapsed),
+        OutputFormat::Tap => format::print_tap(&report.results),
+        OutputFormat::Junit => format::print_junit(&report.results, elapsed),
     }
 
-    if all_results.iter().any(|r| !r.success) {
-        if matches!(args.format, OutputFormat::Pretty) && !all_failures.is_empty() {
-            println!("{}", "═".repeat(SEPARATOR_WIDTH).dimmed());
-            println!("{}", "Flint Visualizer Links:".cyan().bold());
-            for (test_name, failure) in &all_failures {
-                if let Some((spec, path)) = test_specs_map.get(test_name) {
-                    let payload = flint_core::viz_link::FailurePayload::new(
-                        spec.clone(),
-                        Some(path.clone()),
-                        vec![failure.clone()],
-                        failure.tick(),
-                    );
-                    let base_url = std::env::var("FLINT_VIZ_URL")
-                        .unwrap_or_else(|_| "https://flinttestmc.github.io/FlintViz/#".to_string());
-                    if let Ok(url) = flint_core::viz_link::failure_url(&payload, &base_url) {
-                        println!("  [Visualizer Link for {}]:", test_name.bold());
-                        println!("  {}", url.underline().blue());
-                    }
-                }
-            }
-            println!("{}", "═".repeat(SEPARATOR_WIDTH).dimmed());
-            println!();
-        }
+    if report.results.iter().any(|result| !result.success) {
         std::process::exit(1);
     }
 

@@ -13,7 +13,7 @@ use adapter::MinecraftWorld;
 use anyhow::Result;
 use colored::Colorize;
 use flint_core::loader::TestLoader;
-use flint_core::results::{ActionOutcome, AssertFailure, AssertPosition, TestResult};
+use flint_core::results::{ActionOutcome, AssertPosition, AssertionResult, TestResult};
 use flint_core::test_spec::{ActionType, AssertType, TestSpec, TimelineEntry};
 use flint_core::timeline::TimelineAggregate;
 use flint_core::traits::{FlintPlayer, FlintWorld};
@@ -50,13 +50,6 @@ fn cleanup_entity_types(test: &TestSpec) -> BTreeSet<String> {
 
 // Progress bar constants
 const PROGRESS_BAR_WIDTH: usize = 40;
-
-/// Output from a test run, including results and failure details
-pub struct TestRunOutput {
-    pub results: Vec<TestResult>,
-    /// First failure detail per failed test: (test_name, failure_detail)
-    pub failures: Vec<(String, AssertFailure)>,
-}
 
 pub struct TestExecutor {
     pub bot: TestBot,
@@ -515,22 +508,12 @@ impl TestExecutor {
             .collect()
     }
 
-    fn test_max_ticks(aggregate: &TimelineAggregate<'_>, test_count: usize) -> Vec<u32> {
-        let mut max_ticks = vec![0; test_count];
-        for (tick_num, entries) in &aggregate.timeline {
-            for (test_idx, _, _) in entries {
-                max_ticks[*test_idx] = max_ticks[*test_idx].max(*tick_num);
-            }
-        }
-        max_ticks
-    }
-
     /// Run tests in parallel with merged timeline
     pub fn run_tests_parallel(
         &mut self,
         tests_with_offsets: &[(TestSpec, [i32; 3])],
         break_after_setup: bool,
-    ) -> Result<TestRunOutput> {
+    ) -> Result<Vec<TestResult>> {
         let first = Self::validate_test_batch(tests_with_offsets)?;
         self.bot.send_command_synced("tick freeze")?;
         let mut original_gamerules = Vec::new();
@@ -560,7 +543,7 @@ impl TestExecutor {
         &mut self,
         tests_with_offsets: &[(TestSpec, [i32; 3])],
         break_after_setup: bool,
-    ) -> Result<TestRunOutput> {
+    ) -> Result<Vec<TestResult>> {
         let verbose = self.verbose;
 
         if verbose {
@@ -657,15 +640,26 @@ impl TestExecutor {
         // Track results per test: (passed_assertions, failed_assertions)
         let mut test_results: Vec<(usize, usize)> = vec![(0, 0); tests_with_offsets.len()];
 
-        // Track first failure detail per test
-        let mut test_failures: Vec<Option<AssertFailure>> =
-            (0..tests_with_offsets.len()).map(|_| None).collect();
+        let mut results: Vec<_> = tests_with_offsets
+            .iter()
+            .map(|(test, offset)| {
+                let mut result = TestResult::new(test.name.clone()).with_offset(*offset);
+                result.minecraft_ids.clone_from(&test.minecraft_ids);
+                result
+            })
+            .collect();
 
         // Track which tests have been cleaned up
         let mut tests_cleaned: Vec<bool> = vec![false; tests_with_offsets.len()];
 
-        // Calculate max tick for each test
-        let test_max_ticks = Self::test_max_ticks(&aggregate, tests_with_offsets.len());
+        let mut test_max_ticks = vec![0_u32; tests_with_offsets.len()];
+        let mut remaining_actions = vec![0; tests_with_offsets.len()];
+        for (tick, entries) in &aggregate.timeline {
+            for (test_idx, _, _) in entries {
+                test_max_ticks[*test_idx] = test_max_ticks[*test_idx].max(*tick);
+                remaining_actions[*test_idx] += 1;
+            }
+        }
 
         let show_progress = !verbose && !self.quiet;
         let fail_fast = self.fail_fast;
@@ -682,10 +676,13 @@ impl TestExecutor {
                     let (test, _) = &tests_with_offsets[*test_idx];
                     let world = &mut worlds[*test_idx];
                     let player = &mut players[*test_idx];
+                    let result = &mut results[*test_idx];
+                    remaining_actions[*test_idx] -= 1;
 
                     match self.execute_action(world, player, current_tick, entry, *value_idx) {
                         Ok(ActionOutcome::AssertPassed) => {
                             test_results[*test_idx].0 += 1;
+                            result.add_assertion(AssertionResult::Success(current_tick));
                             if let Some(events) = self.events.as_mut()
                                 && let ActionType::Assert { checks } = &entry.action_type
                             {
@@ -733,14 +730,19 @@ impl TestExecutor {
                                         Some(&actual),
                                     )?;
                                 }
-                                test_failures[*test_idx].get_or_insert(detail);
+                                result.add_assertion(AssertionResult::Failure(detail));
                             }
+                            result.success = false;
                             if fail_fast {
                                 break;
                             }
                         }
                         Err(e) => {
                             test_results[*test_idx].1 += 1;
+                            result.success = false;
+                            result
+                                .failure_reason
+                                .get_or_insert_with(|| format!("Tick {current_tick} — {e:#}"));
                             if verbose {
                                 println!(
                                     "    {} [{}] Tick {}: {}",
@@ -874,46 +876,38 @@ impl TestExecutor {
         // Release the chunks only after cleanup has completed.
         self.forceload_regions(tests_with_offsets, false)?;
 
-        // Build results
-        let results: Vec<TestResult> = tests_with_offsets
-            .iter()
-            .enumerate()
-            .map(|(idx, (test, _))| {
+        for (idx, result) in results.iter_mut().enumerate() {
+            result.total_ticks = current_tick.min(test_max_ticks[idx]);
+            if result.success && remaining_actions[idx] > 0 {
+                result.skipped = true;
+                result.skip_reason = Some("Stopped by --fail-fast".to_owned());
+            }
+            if !result.success && result.failure_reason.is_none() {
+                result.failure_reason = Some(format!("{} assertions failed", test_results[idx].1));
+            }
+            if verbose {
                 let (passed, failed) = test_results[idx];
-                let success = failed == 0;
-
-                if verbose {
-                    println!();
-                    if success {
-                        println!(
-                            "  {} [{}] Test passed: {} assertions",
-                            "✓".green().bold(),
-                            test.name,
-                            passed
-                        );
-                    } else {
-                        println!(
-                            "  {} [{}] Test failed: {} passed, {} failed",
-                            "✗".red().bold(),
-                            test.name,
-                            passed,
-                            failed
-                        );
-                    }
-                }
-
-                if success {
-                    TestResult::new(test.name.clone())
+                let (symbol, status) = if result.skipped {
+                    ("→".yellow(), "skipped")
+                } else if result.success {
+                    ("✓".green(), "passed")
                 } else {
-                    TestResult::new(test.name.clone())
-                        .with_failure_reason(format!("{} assertions failed", failed))
-                }
-            })
-            .collect();
+                    ("✗".red(), "failed")
+                };
+                println!(
+                    "\n  {} [{}] Test {}: {} passed, {} failed",
+                    symbol.bold(),
+                    result.test_name,
+                    status,
+                    passed,
+                    failed
+                );
+            }
+        }
 
         // Send test results summary to chat
-        let total_passed = results.iter().filter(|r| r.success).count();
-        let total_failed = results.len() - total_passed;
+        let total_passed = results.iter().filter(|r| r.success && !r.skipped).count();
+        let total_failed = results.iter().filter(|r| !r.success).count();
         let summary = format!(
             "Tests complete: {}/{} passed, {} failed",
             total_passed,
@@ -924,27 +918,22 @@ impl TestExecutor {
 
         // Send individual test results to chat
         for result in &results {
-            let status = if result.success { "PASS" } else { "FAIL" };
+            let status = if result.skipped {
+                "SKIP"
+            } else if result.success {
+                "PASS"
+            } else {
+                "FAIL"
+            };
             let msg = format!("say [{}] {}", status, result.test_name);
             self.bot.send_command_synced(&msg)?;
         }
-
-        // Collect failure details
-        let failures: Vec<(String, AssertFailure)> = tests_with_offsets
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, (test, _))| {
-                test_failures[idx]
-                    .take()
-                    .map(|detail| (test.name.clone(), detail))
-            })
-            .collect();
 
         // A virtual player may have left the shared bot inside a test region. Park the
         // physical bot at the layout center after every run, including playerless runs.
         self.bot.park_at(layout_center)?;
 
-        Ok(TestRunOutput { results, failures })
+        Ok(results)
     }
 
     fn execute_action(

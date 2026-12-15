@@ -170,6 +170,28 @@ jobs:
         cargo run --locked -- FlintBenchmark/tests/ --server localhost:25565 --recursive --verbose
       timeout-minutes: 35
 
+    - name: Publish FlintCLI test report
+      if: always()
+      run: |
+        if [ -f log/flint_report.md ]; then
+          if [ "$(wc -c < log/flint_report.md)" -lt 1000000 ]; then
+            cat log/flint_report.md >> "$GITHUB_STEP_SUMMARY"
+          else
+            head -n 3 log/flint_report.md >> "$GITHUB_STEP_SUMMARY"
+            printf '\nOpen flint_report.md in the flint-test-reports artifact for failure details.\n' >> "$GITHUB_STEP_SUMMARY"
+          fi
+        fi
+
+    - name: Upload FlintCLI test reports
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: flint-test-reports
+        path: |
+          log/flint_report.md
+          log/flint_summary.json
+        if-no-files-found: ignore
+
     - name: Stop Minecraft Server
       if: always()
       run: |

@@ -47,8 +47,14 @@ See **[USAGE.md](USAGE.md)** for the full reference: all flags, output modes, in
 
 ## Debugging and Visualization
 
-### Flint Visualizer Links
-When a test fails in the default `Pretty` format, FlintCLI automatically emits a clickable link containing the compressed test spec and failure data. Clicking this link opens it in the **FlintVisualizer** tool for interactive 3D inspection.
+### Test reports
+
+Each command-line test run writes two files under `log/` in the current directory.
+
+- `log/flint_report.md` lists failures with their source file, expected and actual results, and a clickable **Open in FlintViz** link for assertion failures.
+- `log/flint_summary.json` uses Steel Flint's `name`, `ids`, and `success` fields and includes the failure link when available.
+
+The default terminal output prints the same links. The GitHub Actions run publishes the Markdown report in the job summary and uploads both files as artifacts.
 
 By default, the visualizer URL uses the hosted FlintViz application. You can customize this by setting the `FLINT_VIZ_URL` environment variable:
 

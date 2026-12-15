@@ -147,9 +147,9 @@ impl TestExecutor {
             }
 
             let tests_with_offsets = pair_tests_with_offsets(vec![test]);
-            let output = self.run_tests_parallel(&tests_with_offsets, step_mode)?;
+            let results = self.run_tests_parallel(&tests_with_offsets, step_mode)?;
 
-            for result in &output.results {
+            for result in &results {
                 let status = if result.success { "PASS" } else { "FAIL" };
                 self.bot
                     .send_command(&format!("say [{}] {}", status, result.test_name))?;
@@ -207,9 +207,9 @@ impl TestExecutor {
         let mut failed = 0;
         for group in group_tests_for_execution(specs) {
             let tests_with_offsets = pair_tests_with_offsets(group);
-            let output = self.run_tests_parallel(&tests_with_offsets, false)?;
-            passed += output.results.iter().filter(|r| r.success).count();
-            failed += output.results.iter().filter(|r| !r.success).count();
+            let results = self.run_tests_parallel(&tests_with_offsets, false)?;
+            passed += results.iter().filter(|r| r.success && !r.skipped).count();
+            failed += results.iter().filter(|r| !r.success).count();
         }
         Ok((passed, failed))
     }
