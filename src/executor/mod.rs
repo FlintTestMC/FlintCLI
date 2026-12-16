@@ -427,8 +427,23 @@ impl TestExecutor {
         }
 
         let game_time = adapter::query_gametime(&self.bot)?;
-        for _ in 0..(20 - game_time % 20) % 20 {
-            tick::step_tick(&mut self.bot, false)?;
+        let alignment_ticks = (20 - game_time % 20) % 20;
+        match alignment_ticks {
+            0 => {}
+            1 => {
+                tick::step_tick(&mut self.bot, false)?;
+            }
+            _ => {
+                tick::sprint_ticks(&mut self.bot, alignment_ticks as u32, false)?;
+            }
+        }
+        if alignment_ticks > 0 {
+            let expected = game_time + alignment_ticks;
+            let actual = adapter::query_gametime(&self.bot)?;
+            anyhow::ensure!(
+                actual == expected,
+                "World setup advanced game time from {game_time} to {actual}, expected {expected}"
+            );
         }
         self.bot
             .send_command_synced(&format!("time set {}", world_config.time))?;
