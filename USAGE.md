@@ -25,11 +25,29 @@ flintmc [OPTIONS] --server <SERVER> [PATH]
 | `--verbose` | `-v` | Show detailed per-action output during execution |
 | `--quiet` | `-q` | Suppress the progress bar |
 | `--fail-fast` | | Stop after the first test failure |
+| `--repeat <N>` | | Run the suite N times. With N greater than 1, each round shuffles before batching |
+| `--shuffle-seed <SEED>` | | Shuffle even for a single round and use this seed for the first round |
 | `--list` | | List discovered tests and exit |
 | `--dry-run` | | Show what would be run without connecting to the server |
 | `--format <FORMAT>` | | Output format: `pretty` (default), `json`, `tap`, `junit` |
 
 ## Running tests
+
+### Repeat with shuffled batches
+
+Run the benchmark five times against a local server. Each round reshuffles the selected fixtures before planning batches, so tests can run next to different fixtures and at different offsets.
+
+```bash
+flintmc FlintBenchmark/tests/ -r -s localhost:25565 --repeat 5
+```
+
+FlintCLI prints each round's seed and records it in the reports. Replay a round with the same test selection and server distances by passing its seed.
+
+```bash
+flintmc FlintBenchmark/tests/ -r -s localhost:25565 --shuffle-seed 12345
+```
+
+A failure in any round makes the command exit with status 1. By default, later rounds still run. Use `--fail-fast` to stop at the first failure or `--dry-run` to preview the shuffled batches offline.
 
 ### Single test file
 ```bash

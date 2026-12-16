@@ -14,6 +14,8 @@ use flint_core::spatial::{group_tests_for_execution, pair_tests_with_offsets};
 use flint_core::test_spec::{ActionType, TestSpec};
 use spatial_batch::split_tests_by_simulation_distance;
 use std::collections::HashMap;
+use std::fmt;
+use std::num::NonZeroU32;
 use std::path::Path;
 use std::path::PathBuf;
 use std::time::Instant;
@@ -102,6 +104,14 @@ struct Args {
     #[arg(long)]
     fail_fast: bool,
 
+    /// Run the suite N times, shuffling test order before batching each round
+    #[arg(long, default_value = "1", value_name = "N", conflicts_with_all = ["interactive", "record", "list"])]
+    repeat: NonZeroU32,
+
+    /// Shuffle with this seed to reproduce a round's test order
+    #[arg(long, value_name = "SEED", conflicts_with_all = ["interactive", "record", "list"])]
+    shuffle_seed: Option<u64>,
+
     /// List discovered tests and exit
     #[arg(long)]
     list: bool,
@@ -123,6 +133,45 @@ struct Args {
     /// Coordinates are emitted in test-local space.
     #[arg(long, value_name = "PATH")]
     emit_events: Option<PathBuf>,
+}
+
+#[derive(Clone, Copy)]
+struct ShuffledRound {
+    number: u32,
+    seed: u64,
+}
+
+impl fmt::Display for ShuffledRound {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "Round {} (shuffle seed {})",
+            self.number, self.seed
+        )
+    }
+}
+
+impl Args {
+    fn rounds(&self) -> impl Iterator<Item = Option<ShuffledRound>> {
+        let count = self.repeat.get();
+        let seed = self
+            .shuffle_seed
+            .or_else(|| (count > 1).then(|| fastrand::u64(..)));
+        (1..=count).map(move |number| {
+            seed.map(|seed| ShuffledRound {
+                number,
+                seed: seed.wrapping_add(u64::from(number - 1)),
+            })
+        })
+    }
+}
+
+fn test_order<T>(tests: &[T], round: Option<ShuffledRound>) -> Vec<&T> {
+    let mut order: Vec<_> = tests.iter().collect();
+    if let Some(round) = round {
+        fastrand::Rng::with_seed(round.seed).shuffle(&mut order);
+    }
+    order
 }
 
 fn initialize_logging() {
@@ -209,7 +258,7 @@ fn print_test_list(test_files: &[PathBuf]) {
     }
 }
 
-fn print_dry_run(test_files: &[PathBuf]) {
+fn print_dry_run(test_files: &[&PathBuf]) {
     let batches: Vec<_> = test_files
         .chunks(CHUNK_SIZE)
         .flat_map(|chunk| {
@@ -319,6 +368,10 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
+    if args.repeat.get() > 1 && args.emit_events.is_some() {
+        anyhow::bail!("--emit-events supports only one round");
+    }
+
     let verbose = args.verbose;
 
     if verbose {
@@ -327,7 +380,10 @@ fn main() -> Result<()> {
     }
 
     let mut test_loader = create_test_loader(&args)?;
-    let test_files = collect_test_files(&args, &test_loader)?;
+    let mut test_files = collect_test_files(&args, &test_loader)?;
+    if args.repeat.get() > 1 || args.shuffle_seed.is_some() {
+        test_files.sort();
+    }
     let interactive_mode = args.interactive || args.record.is_some();
     require_discovered_tests(&args, &test_files, interactive_mode)?;
 
@@ -341,7 +397,12 @@ fn main() -> Result<()> {
     }
 
     if args.dry_run {
-        print_dry_run(&test_files);
+        for round in args.rounds() {
+            if let Some(round) = round {
+                println!("{round}\n");
+            }
+            print_dry_run(&test_order(&test_files, round));
+        }
         return Ok(());
     }
 
@@ -393,11 +454,87 @@ fn main() -> Result<()> {
         );
     }
 
-    // Load all tests and run in chunks
-    let total_tests = parsed_tests.len();
-    let chunks: Vec<_> = parsed_tests.chunks(CHUNK_SIZE).collect();
-    let total_chunks = chunks.len();
+    let start_time = Instant::now();
+    let mut report = report::Report::new();
+    let mut run_error = None;
+    for round in args.rounds() {
+        if let Some(round) = round {
+            eprintln!("{round}");
+        }
+        let order = test_order(&parsed_tests, round);
+        if let Err(error) = run_round(
+            &mut executor,
+            &args,
+            &order,
+            round,
+            effective_chunk_distance,
+            &mut report,
+        ) {
+            run_error = Some(error);
+            break;
+        }
+        if args.fail_fast && report.results.iter().any(|result| !result.success) {
+            break;
+        }
+    }
 
+    let elapsed = start_time.elapsed();
+    let report_dir = Path::new("log");
+    if let Some(error) = run_error {
+        if !report.results.is_empty() {
+            if let Err(write_error) = report.write(report_dir, elapsed) {
+                return Err(error.context(format!(
+                    "Also failed to write test reports: {write_error:#}"
+                )));
+            }
+            eprintln!(
+                "Partial test reports written to log/flint_report.md and log/flint_summary.json"
+            );
+        }
+        return Err(error);
+    }
+    report.write(report_dir, elapsed)?;
+    eprintln!("Test reports written to log/flint_report.md and log/flint_summary.json");
+
+    match args.format {
+        OutputFormat::Pretty => {
+            if verbose {
+                print_test_summary(&report.results, SEPARATOR_WIDTH);
+            } else {
+                print_concise_summary(&report.results, elapsed);
+            }
+            for (name, url) in report.failure_links() {
+                println!(
+                    "[{}] Open in FlintViz: {}",
+                    name.bold(),
+                    url.underline().blue()
+                );
+            }
+        }
+        OutputFormat::Json => format::print_json(&report.results, elapsed),
+        OutputFormat::Tap => format::print_tap(&report.results),
+        OutputFormat::Junit => format::print_junit(&report.results, elapsed),
+    }
+
+    if report.results.iter().any(|result| !result.success) {
+        std::process::exit(1);
+    }
+
+    Ok(())
+}
+
+fn run_round(
+    executor: &mut executor::TestExecutor,
+    args: &Args,
+    order: &[&(TestSpec, PathBuf)],
+    round: Option<ShuffledRound>,
+    effective_chunk_distance: u32,
+    report: &mut report::Report,
+) -> Result<()> {
+    let total_tests = order.len();
+    let chunks = order.chunks(CHUNK_SIZE);
+    let total_chunks = chunks.len();
+    let verbose = args.verbose;
     if verbose {
         println!(
             "{} Running {} tests in {} chunk(s) of up to {}\n",
@@ -410,17 +547,14 @@ fn main() -> Result<()> {
         eprintln!("Running {} tests...", format_number(total_tests));
     }
 
-    let start_time = Instant::now();
-    let mut report = report::Report::new();
-
-    'chunks: for (chunk_idx, chunk) in chunks.iter().enumerate() {
+    for (chunk_idx, chunk) in chunks.enumerate() {
         if verbose {
             print_chunk_header(chunk_idx, total_chunks, chunk.len());
         }
 
         let mut chunk_specs = Vec::with_capacity(chunk.len());
         let mut sources: HashMap<_, Vec<_>> = HashMap::new();
-        for (test, test_file) in chunk.iter() {
+        for &(test, test_file) in chunk {
             sources
                 .entry(test.name.as_str())
                 .or_default()
@@ -472,11 +606,11 @@ fn main() -> Result<()> {
                     .position(|(world, _)| *world == spec.world_config())
                     .unwrap();
                 let (_, path) = candidates.remove(index);
-                report.add(result, spec, path)?;
+                report.add(result, spec, path, round)?;
             }
 
             if args.fail_fast && failed {
-                break 'chunks;
+                return Ok(());
             }
         }
 
@@ -491,33 +625,28 @@ fn main() -> Result<()> {
         }
     }
 
-    let elapsed = start_time.elapsed();
-    report.write(Path::new("log"), elapsed)?;
-    eprintln!("Test reports written to log/flint_report.md and log/flint_summary.json");
-
-    match args.format {
-        OutputFormat::Pretty => {
-            if verbose {
-                print_test_summary(&report.results, SEPARATOR_WIDTH);
-            } else {
-                print_concise_summary(&report.results, elapsed);
-            }
-            for (name, url) in report.failure_links() {
-                println!(
-                    "[{}] Open in FlintViz: {}",
-                    name.bold(),
-                    url.underline().blue()
-                );
-            }
-        }
-        OutputFormat::Json => format::print_json(&report.results, elapsed),
-        OutputFormat::Tap => format::print_tap(&report.results),
-        OutputFormat::Junit => format::print_junit(&report.results, elapsed),
-    }
-
-    if report.results.iter().any(|result| !result.success) {
-        std::process::exit(1);
-    }
-
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Args, test_order};
+    use clap::Parser;
+
+    #[test]
+    fn shuffle_seed_replays_a_repeat_round() {
+        let args =
+            Args::try_parse_from(["flintmc", "--repeat", "3", "--shuffle-seed", "21"]).unwrap();
+        let rounds = args.rounds().collect::<Vec<_>>();
+        let replay = Args::try_parse_from(["flintmc", "--shuffle-seed", "22"]).unwrap();
+        let tests = (0..100).collect::<Vec<_>>();
+
+        let first = test_order(&tests, rounds[0]);
+        let second = test_order(&tests, rounds[1]);
+        assert_ne!(first, second);
+        assert_eq!(second, test_order(&tests, replay.rounds().next().unwrap()));
+        let mut members = second;
+        members.sort_unstable();
+        assert_eq!(members, tests.iter().collect::<Vec<_>>());
+    }
 }

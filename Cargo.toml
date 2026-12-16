@@ -18,3 +18,4 @@ parking_lot = "0.12"
 flint-core = { git = "https://github.com/FlintTestMC/flint-core", rev = "215d50daf3105d3b6655c9dc11af48cc9486732d" }
 clap_complete = "4.5.65"
 rustc-hash = "2.1"
+fastrand = "2.4"

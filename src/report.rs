@@ -1,3 +1,4 @@
+use crate::ShuffledRound;
 use anyhow::{Context, Result};
 use flint_core::results::{AssertionResult, TestResult};
 use flint_core::test_spec::TestSpec;
@@ -17,8 +18,10 @@ pub struct Report {
 }
 
 struct ReportCase {
+    name: String,
     source: PathBuf,
     failure_url: Option<String>,
+    round: Option<ShuffledRound>,
 }
 
 impl Report {
@@ -30,7 +33,13 @@ impl Report {
         }
     }
 
-    pub fn add(&mut self, result: TestResult, spec: &TestSpec, source: &Path) -> Result<()> {
+    pub fn add(
+        &mut self,
+        mut result: TestResult,
+        spec: &TestSpec,
+        source: &Path,
+        round: Option<ShuffledRound>,
+    ) -> Result<()> {
         let failures: Vec<_> = result
             .assertions
             .iter()
@@ -53,9 +62,14 @@ impl Report {
             })?)
         };
         self.cases.push(ReportCase {
+            name: result.test_name.clone(),
             source: source.to_owned(),
             failure_url,
+            round,
         });
+        if let Some(round) = round {
+            result.test_name = format!("{} [round {}]", result.test_name, round.number);
+        }
         self.results.push(result);
         Ok(())
     }
@@ -91,11 +105,15 @@ impl Report {
             .zip(&self.cases)
             .map(|(result, case)| {
                 let mut row = json!({
-                    "name": result.test_name,
+                    "name": case.name,
                     "ids": result.minecraft_ids,
                     "success": result.success && !result.skipped,
                     "source": case.source.to_string_lossy(),
                 });
+                if let Some(round) = case.round {
+                    row["round"] = json!(round.number);
+                    row["shuffle_seed"] = json!(round.seed.to_string());
+                }
                 if let Some(reason) = &result.skip_reason {
                     row["skipped"] = json!(true);
                     row["skip_reason"] = json!(reason);
@@ -126,9 +144,18 @@ impl Report {
             .zip(&self.cases)
             .filter(|(result, _)| !result.success)
         {
-            let name = markdown_text(&result.test_name);
+            let name = markdown_text(&case.name);
             let source = markdown_text(&case.source.to_string_lossy());
-            writeln!(markdown, "\n## {name}\n\n{source}").unwrap();
+            if let Some(round) = case.round {
+                writeln!(
+                    markdown,
+                    "\n## {name} · Round {}\n\n{source}\n\nShuffle seed `{}`",
+                    round.number, round.seed
+                )
+                .unwrap();
+            } else {
+                writeln!(markdown, "\n## {name}\n\n{source}").unwrap();
+            }
             if let Some(url) = &case.failure_url {
                 writeln!(markdown, "\n[Open in FlintViz](<{url}>)").unwrap();
             }
