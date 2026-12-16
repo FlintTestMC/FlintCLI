@@ -705,33 +705,39 @@ impl TestBot {
     pub(crate) fn wait_until(
         &self,
         operation: &str,
-        predicate: impl FnMut() -> bool,
-    ) -> Result<()> {
-        self.wait_until_timeout(
-            operation,
-            std::time::Duration::from_millis(STATE_SYNC_TIMEOUT_MS),
-            predicate,
-        )
-    }
-
-    pub(crate) fn wait_for_block_chunk(&self, pos: [i32; 3]) -> Result<()> {
-        self.wait_until_timeout(
-            "target block chunk availability",
-            std::time::Duration::from_millis(CHUNK_SYNC_TIMEOUT_MS),
-            || self.get_block(pos).is_ok_and(|block| block.is_some()),
-        )
-    }
-
-    fn wait_until_timeout(
-        &self,
-        operation: &str,
-        timeout: std::time::Duration,
         mut predicate: impl FnMut() -> bool,
     ) -> Result<()> {
+        Self::wait_for(
+            operation,
+            std::time::Duration::from_millis(STATE_SYNC_TIMEOUT_MS),
+            || Ok(predicate().then_some(())),
+        )
+    }
+
+    pub(crate) fn wait_for_block(&self, pos: [i32; 3]) -> Result<String> {
+        Self::wait_for_block_data(pos, || self.get_block(pos))
+    }
+
+    fn wait_for_block_data(
+        pos: [i32; 3],
+        read: impl FnMut() -> Result<Option<String>>,
+    ) -> Result<String> {
+        Self::wait_for(
+            &format!("block data at {pos:?}"),
+            std::time::Duration::from_millis(CHUNK_SYNC_TIMEOUT_MS),
+            read,
+        )
+    }
+
+    fn wait_for<T>(
+        operation: &str,
+        timeout: std::time::Duration,
+        mut read: impl FnMut() -> Result<Option<T>>,
+    ) -> Result<T> {
         let deadline = std::time::Instant::now() + timeout;
         while std::time::Instant::now() < deadline {
-            if predicate() {
-                return Ok(());
+            if let Some(value) = read()? {
+                return Ok(value);
             }
             std::thread::sleep(std::time::Duration::from_millis(STATE_SYNC_POLL_MS));
         }
@@ -842,5 +848,22 @@ fn normalized_item_id(id: &str) -> String {
         id.to_string()
     } else {
         format!("minecraft:{id}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TestBot;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn block_read_waits_for_late_chunk_data() {
+        let available_at = Instant::now() + Duration::from_millis(650);
+        let expected = "minecraft:horn_coral_wall_fan";
+        let block = TestBot::wait_for_block_data([32, 1, -65], || {
+            Ok((Instant::now() >= available_at).then(|| expected.to_owned()))
+        })
+        .unwrap();
+        assert_eq!(block, expected);
     }
 }

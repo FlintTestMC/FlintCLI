@@ -87,7 +87,7 @@ impl MinecraftWorld {
             world_pos[0], world_pos[1], world_pos[2], block_spec
         );
         let expected = block.clone();
-        self.bot.wait_for_block_chunk(world_pos)?;
+        self.bot.wait_for_block(world_pos)?;
         self.bot.send_command(&cmd)?;
         self.bot.sync_client_world()?;
         self.bot.wait_until("block synchronization", || {
@@ -134,23 +134,16 @@ impl FlintWorld for MinecraftWorld {
 
     fn get_block(&self, pos: BlockPos, requested_nbt: &[String]) -> Result<Block> {
         let world_pos = self.world_pos(pos);
-        for _ in 0..10 {
-            if let Ok(Some(actual_block_str)) = self.bot.get_block(world_pos) {
-                let mut block = block::make_block(&actual_block_str);
-                let mut values = Vec::with_capacity(requested_nbt.len());
-                for path in requested_nbt {
-                    values.push((path.clone(), query_block_data(&self.bot, world_pos, path)?));
-                }
-                let nbt = flint_core::test_spec::EntityNbt::from_string_values(values);
-                if !requested_nbt.is_empty() {
-                    block.nbt = Some(nbt);
-                }
-                return Ok(block);
+        let actual = self.bot.wait_for_block(world_pos)?;
+        let mut block = block::make_block(&actual);
+        if !requested_nbt.is_empty() {
+            let mut values = Vec::with_capacity(requested_nbt.len());
+            for path in requested_nbt {
+                values.push((path.clone(), query_block_data(&self.bot, world_pos, path)?));
             }
-            std::thread::sleep(std::time::Duration::from_millis(50));
+            block.nbt = Some(EntityNbt::from_string_values(values));
         }
-
-        anyhow::bail!("timed out reading block at {world_pos:?}")
+        Ok(block)
     }
 
     fn set_block(&mut self, pos: BlockPos, block: &Block) -> Result<()> {
