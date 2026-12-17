@@ -25,11 +25,29 @@ flintmc [OPTIONS] --server <SERVER> [PATH]
 | `--verbose` | `-v` | Show detailed per-action output during execution |
 | `--quiet` | `-q` | Suppress the progress bar |
 | `--fail-fast` | | Stop after the first test failure |
+| `--repeat <N>` | | Run the suite N times. With N greater than 1, each round shuffles before batching |
+| `--shuffle-seed <SEED>` | | Shuffle even for a single round and use this seed for the first round |
 | `--list` | | List discovered tests and exit |
 | `--dry-run` | | Show what would be run without connecting to the server |
 | `--format <FORMAT>` | | Output format: `pretty` (default), `json`, `tap`, `junit` |
 
 ## Running tests
+
+### Repeat with shuffled batches
+
+Run the benchmark five times against a local server. Each round reshuffles the selected fixtures before planning batches, so tests can run next to different fixtures and at different offsets.
+
+```bash
+flintmc FlintBenchmark/tests/ -r -s localhost:25565 --repeat 5
+```
+
+FlintCLI prints each round's seed and records it in the reports. Replay a round with the same test selection and server distances by passing its seed.
+
+```bash
+flintmc FlintBenchmark/tests/ -r -s localhost:25565 --shuffle-seed 12345
+```
+
+A failure in any round makes the command exit with status 1. By default, later rounds still run. Use `--fail-fast` to stop at the first failure or `--dry-run` to preview the shuffled batches offline.
 
 ### Single test file
 ```bash
@@ -49,6 +67,17 @@ flintmc example_tests/ -s localhost:25565 -r
 ### Filter by tags
 ```bash
 flintmc -s localhost:25565 -t redstone -t pistons
+```
+
+### Position-sensitive and tick-order tests
+
+Set `setup.center` to `true` for a test that uses exact Overworld coordinates. FlintMC runs it alone and maps test `[0, 0, 0]` to world `[0, 0, 0]`. This also applies to its cleanup region, which FlintMC clears before and after the test. Use a dedicated test world.
+
+Set `setup.isolate` to `true` for a test that needs its own tick batch with the usual spatial offset. Both settings default to `false` and work in interactive mode.
+
+```bash
+flintmc example_tests/redstone/redstone_dust_update_order.json -s localhost:25565
+flintmc example_tests/entities/item_hopper_pickup_order.json -s localhost:25565
 ```
 
 ## Output modes
@@ -333,7 +362,7 @@ Tests are JSON files:
 
 `setup.cleanup.region` defines the area cleared before and after the test. Optional but recommended to avoid test interference.
 
-`setup.world` controls global server state for a test. When omitted, FlintCLI uses the values shown above. Boolean, integer, and string gamerule values are supported. Tests with the same resolved world configuration run together in parallel; tests with different configurations run in separate sequential batches.
+`setup.world` controls global server state for a test. When omitted, FlintCLI uses the values shown above. Boolean, integer, and string gamerule values are supported. Tests with the same resolved world configuration run together in parallel. FlintMC restores the server's previous values for any gamerules changed by a batch before the next batch starts.
 
 `breakpoints` lists ticks where execution pauses for inspection. Optional.
 

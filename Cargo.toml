@@ -5,7 +5,7 @@ edition = "2024"
 license = "MIT"
 
 [dependencies]
-azalea = { git = "https://github.com/azalea-rs/azalea", rev = "a8959f62" }
+azalea = { git = "https://github.com/azalea-rs/azalea", rev = "fb3f3ea8edc927f664ee284aed3df3a55e15cc14" }
 tokio = { version = "1.48", features = ["full"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
@@ -15,6 +15,7 @@ colored = "3.0"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 parking_lot = "0.12"
-flint-core = { git = "https://github.com/FlintTestMC/flint-core", rev = "a6f4d12c02cd37877d5b77e81b51477b16ab54c3" }
+flint-core = { git = "https://github.com/FlintTestMC/flint-core", rev = "215d50daf3105d3b6655c9dc11af48cc9486732d" }
 clap_complete = "4.5.65"
 rustc-hash = "2.1"
+fastrand = "2.4"

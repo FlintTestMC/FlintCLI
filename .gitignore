@@ -1,3 +1,5 @@
 /target
 .cache/index.json
 .idea
+/log/flint_report.md
+/log/flint_summary.json

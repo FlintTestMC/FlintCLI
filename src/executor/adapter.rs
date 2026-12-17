@@ -3,7 +3,7 @@ use crate::executor::block;
 use crate::executor::tick;
 use anyhow::Result;
 use flint_core::BlockPos;
-use flint_core::test_spec::{Block, EntityNbt, GameMode, Item, PlayerSlot};
+use flint_core::test_spec::{Block, EntityNbt, GameMode, GameruleValue, Item, PlayerSlot};
 use flint_core::traits::{EntityState, FlintAdapter, FlintPlayer, FlintWorld, ServerInfo};
 use std::collections::HashMap;
 
@@ -35,7 +35,7 @@ impl FlintAdapter for MinecraftAdapter {
 
     fn server_info(&self) -> ServerInfo {
         ServerInfo {
-            minecraft_version: "1.21.8".to_string(),
+            minecraft_version: azalea::protocol::packets::VERSION_NAME.to_string(),
         }
     }
 }
@@ -87,7 +87,7 @@ impl MinecraftWorld {
             world_pos[0], world_pos[1], world_pos[2], block_spec
         );
         let expected = block.clone();
-        self.bot.wait_for_block_chunk(world_pos)?;
+        self.bot.wait_for_block(world_pos)?;
         self.bot.send_command(&cmd)?;
         self.bot.sync_client_world()?;
         self.bot.wait_until("block synchronization", || {
@@ -127,25 +127,23 @@ impl FlintWorld for MinecraftWorld {
         query_daytime(&self.bot)
     }
 
+    fn set_gamerule(&mut self, rule: String, value: GameruleValue) -> Result<()> {
+        self.bot
+            .send_command_synced(&format!("gamerule {rule} {value}"))
+    }
+
     fn get_block(&self, pos: BlockPos, requested_nbt: &[String]) -> Result<Block> {
         let world_pos = self.world_pos(pos);
-        for _ in 0..10 {
-            if let Ok(Some(actual_block_str)) = self.bot.get_block(world_pos) {
-                let mut block = block::make_block(&actual_block_str);
-                let mut values = Vec::with_capacity(requested_nbt.len());
-                for path in requested_nbt {
-                    values.push((path.clone(), query_block_data(&self.bot, world_pos, path)?));
-                }
-                let nbt = flint_core::test_spec::EntityNbt::from_string_values(values);
-                if !requested_nbt.is_empty() {
-                    block.nbt = Some(nbt);
-                }
-                return Ok(block);
+        let actual = self.bot.wait_for_block(world_pos)?;
+        let mut block = block::make_block(&actual);
+        if !requested_nbt.is_empty() {
+            let mut values = Vec::with_capacity(requested_nbt.len());
+            for path in requested_nbt {
+                values.push((path.clone(), query_block_data(&self.bot, world_pos, path)?));
             }
-            std::thread::sleep(std::time::Duration::from_millis(50));
+            block.nbt = Some(EntityNbt::from_string_values(values));
         }
-
-        anyhow::bail!("timed out reading block at {world_pos:?}")
+        Ok(block)
     }
 
     fn set_block(&mut self, pos: BlockPos, block: &Block) -> Result<()> {
@@ -384,6 +382,27 @@ pub(crate) fn query_gametime(bot: &TestBot) -> Result<u64> {
     query_time_command(bot, "time query gametime", "game time")
 }
 
+pub(crate) fn query_gamerule(bot: &TestBot, name: &str) -> Result<String> {
+    let _query_guard = bot.lock_command_query();
+    drain_chat(bot);
+    bot.send_command(&format!("gamerule {name}"))?;
+
+    let short_name = name.rsplit(':').next().unwrap_or(name);
+    let started = std::time::Instant::now();
+    while started.elapsed() < std::time::Duration::from_secs(3) {
+        if let Some((None, message)) =
+            bot.recv_chat_timeout(std::time::Duration::from_millis(tick::CHAT_POLL_TIMEOUT_MS))
+            && let Some((rule, value)) = message
+                .strip_prefix("Game rule ")
+                .and_then(|message| message.split_once(" is currently set to "))
+            && (rule == name || rule == short_name)
+        {
+            return Ok(value.trim().to_owned());
+        }
+    }
+    anyhow::bail!("timed out querying gamerule {name}")
+}
+
 fn query_time_command(bot: &TestBot, command: &str, label: &str) -> Result<u64> {
     let _query_guard = bot.lock_command_query();
     drain_chat(bot);
@@ -577,6 +596,8 @@ impl FlintPlayer for MinecraftPlayer {
 impl MinecraftPlayer {
     pub(crate) fn set_slot_checked(&mut self, slot: PlayerSlot, item: Option<&Item>) -> Result<()> {
         self.restore_state_checked()?;
+        let item = item
+            .filter(|item| item.count != 0 && !matches!(item.id.as_str(), "air" | "minecraft:air"));
         if let Some(item) = item {
             self.inventory.insert(slot, item.clone());
         } else {

@@ -24,7 +24,7 @@ jobs:
     - name: Set up Rust
       uses: dtolnay/rust-toolchain@master
       with:
-        toolchain: nightly-2026-08-21
+        toolchain: nightly-2026-11-17
 
     - name: Cache Rust dependencies
       uses: actions/cache@v4
@@ -35,16 +35,16 @@ jobs:
           ~/.cargo/registry/cache/
           ~/.cargo/git/db/
           target/
-        key: ${{ runner.os }}-cargo-nightly-2026-08-21-${{ hashFiles('**/Cargo.lock') }}
+        key: ${{ runner.os }}-cargo-nightly-2026-11-17-${{ hashFiles('**/Cargo.lock') }}
         restore-keys: |
-          ${{ runner.os }}-cargo-nightly-2026-08-21-
+          ${{ runner.os }}-cargo-nightly-2026-11-17-
 
     - name: Download Minecraft Server
       run: |
         mkdir -p minecraft-server
         cd minecraft-server
-        # Download Fabric 26.2
-        wget -O server.jar https://meta.fabricmc.net/v2/versions/loader/26.2/0.19.3/1.1.1/server/jar
+        # Download Fabric for Minecraft 26.3
+        wget -O server.jar https://meta.fabricmc.net/v2/versions/loader/26.3/0.20.1/1.1.2/server/jar
         echo "eula=true" > eula.txt
 
     - name: Configure Minecraft Server
@@ -72,7 +72,7 @@ jobs:
         function-permission-level=2
         gamemode=creative
         generate-structures=false
-        generator-settings={}
+        generator-settings={"biome":"minecraft:plains","layers":[{"block":"minecraft:bedrock","height":1},{"block":"minecraft:dirt","height":2},{"block":"minecraft:grass_block","height":1}]}
         hardcore=false
         hide-online-players=false
         initial-disabled-packs=
@@ -160,11 +160,37 @@ jobs:
     - name: Run unit tests
       run: cargo test --locked
 
+    - name: Run centered and isolated examples
+      run: cargo run --locked -- example_tests/ --recursive --tag update-order --tag cooldown --server localhost:25565 --verbose
+      timeout-minutes: 2
+
     - name: Run FlintMC Tests
       run: |
         # Run all example tests
         cargo run --locked -- FlintBenchmark/tests/ --server localhost:25565 --recursive --verbose
-      timeout-minutes: 10
+      timeout-minutes: 35
+
+    - name: Publish FlintCLI test report
+      if: always()
+      run: |
+        if [ -f log/flint_report.md ]; then
+          if [ "$(wc -c < log/flint_report.md)" -lt 1000000 ]; then
+            cat log/flint_report.md >> "$GITHUB_STEP_SUMMARY"
+          else
+            head -n 3 log/flint_report.md >> "$GITHUB_STEP_SUMMARY"
+            printf '\nOpen flint_report.md in the flint-test-reports artifact for failure details.\n' >> "$GITHUB_STEP_SUMMARY"
+          fi
+        fi
+
+    - name: Upload FlintCLI test reports
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: flint-test-reports
+        path: |
+          log/flint_report.md
+          log/flint_summary.json
+        if-no-files-found: ignore
 
     - name: Stop Minecraft Server
       if: always()

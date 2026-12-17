@@ -13,7 +13,7 @@ use adapter::MinecraftWorld;
 use anyhow::Result;
 use colored::Colorize;
 use flint_core::loader::TestLoader;
-use flint_core::results::{ActionOutcome, AssertFailure, AssertPosition, TestResult};
+use flint_core::results::{ActionOutcome, AssertPosition, AssertionResult, TestResult};
 use flint_core::test_spec::{ActionType, AssertType, TestSpec, TimelineEntry};
 use flint_core::timeline::TimelineAggregate;
 use flint_core::traits::{FlintPlayer, FlintWorld};
@@ -23,8 +23,9 @@ use std::io::Write;
 // Timing constants
 const DEFAULT_TESTS_DIR: &str = "FlintBenchmark/tests";
 
-fn asserted_entity_types(test: &TestSpec) -> BTreeSet<String> {
-    test.timeline
+fn cleanup_entity_types(test: &TestSpec) -> BTreeSet<String> {
+    let mut entity_types: BTreeSet<_> = test
+        .timeline
         .iter()
         .filter_map(|entry| match &entry.action_type {
             ActionType::Assert { checks } => Some(checks),
@@ -41,18 +42,14 @@ fn asserted_entity_types(test: &TestSpec) -> BTreeSet<String> {
                     character.is_ascii_alphanumeric() || matches!(character, '_' | '-' | ':' | '.')
                 })
         })
-        .collect()
+        .collect();
+    // Blocks and containers can leave drops even when the timeline never asserts an item entity.
+    entity_types.insert("minecraft:item".to_owned());
+    entity_types
 }
 
 // Progress bar constants
 const PROGRESS_BAR_WIDTH: usize = 40;
-
-/// Output from a test run, including results and failure details
-pub struct TestRunOutput {
-    pub results: Vec<TestResult>,
-    /// First failure detail per failed test: (test_name, failure_detail)
-    pub failures: Vec<(String, AssertFailure)>,
-}
 
 pub struct TestExecutor {
     pub bot: TestBot,
@@ -377,6 +374,13 @@ impl TestExecutor {
         let Some((first, _)) = tests_with_offsets.first() else {
             anyhow::bail!("cannot run an empty test batch");
         };
+        if tests_with_offsets.len() > 1
+            && let Some((test, _)) = tests_with_offsets
+                .iter()
+                .find(|(test, _)| test.requires_own_batch())
+        {
+            anyhow::bail!("test '{}' requires its own batch", test.name);
+        }
         if tests_with_offsets
             .iter()
             .any(|(test, _)| test.world_config() != first.world_config())
@@ -405,19 +409,41 @@ impl TestExecutor {
         ]
     }
 
-    fn configure_batch_world(&mut self, first: &TestSpec) -> Result<()> {
-        self.bot.send_command_synced("tick freeze")?;
-        let game_time = adapter::query_gametime(&self.bot)?;
-        for _ in 0..(20 - game_time % 20) % 20 {
-            tick::step_tick(&mut self.bot, false)?;
-        }
-
+    fn configure_batch_world(
+        &mut self,
+        first: &TestSpec,
+        original_gamerules: &mut Vec<(String, String)>,
+    ) -> Result<()> {
         let world_config = first.world_config();
         let mut gamerules: Vec<_> = world_config.gamerules.iter().collect();
         gamerules.sort_by_key(|(name, _)| *name);
         for (name, value) in gamerules {
-            self.bot
-                .send_command_synced(&format!("gamerule {name} {value}"))?;
+            let original = adapter::query_gamerule(&self.bot, name)?;
+            if original != value.to_string() {
+                original_gamerules.push((name.clone(), original));
+                self.bot
+                    .send_command_synced(&format!("gamerule {name} {value}"))?;
+            }
+        }
+
+        let game_time = adapter::query_gametime(&self.bot)?;
+        let alignment_ticks = (20 - game_time % 20) % 20;
+        match alignment_ticks {
+            0 => {}
+            1 => {
+                tick::step_tick(&mut self.bot, false)?;
+            }
+            _ => {
+                tick::sprint_ticks(&mut self.bot, alignment_ticks as u32, false)?;
+            }
+        }
+        if alignment_ticks > 0 {
+            let expected = game_time + alignment_ticks;
+            let actual = adapter::query_gametime(&self.bot)?;
+            anyhow::ensure!(
+                actual == expected,
+                "World setup advanced game time from {game_time} to {actual}, expected {expected}"
+            );
         }
         self.bot
             .send_command_synced(&format!("time set {}", world_config.time))?;
@@ -430,12 +456,12 @@ impl TestExecutor {
         let region = test.cleanup_region();
         let min = self.apply_offset(region[0], offset);
         let max = self.apply_offset(region[1], offset);
-        self.bot.send_command_synced(&format!(
+        self.bot.send_command(&format!(
             "fill {} {} {} {} {} {} air",
             min[0], min[1], min[2], max[0], max[1], max[2]
         ))?;
-        for entity_type in asserted_entity_types(test) {
-            self.bot.send_command_synced(&format!(
+        for entity_type in cleanup_entity_types(test) {
+            self.bot.send_command(&format!(
                 "kill @e[type={entity_type},x={},y={},z={},dx={},dy={},dz={}]",
                 min[0],
                 min[1],
@@ -445,7 +471,7 @@ impl TestExecutor {
                 max[2] - min[2]
             ))?;
         }
-        Ok(())
+        self.bot.sync_client_world()
     }
 
     fn create_batch_worlds(
@@ -497,32 +523,58 @@ impl TestExecutor {
             .collect()
     }
 
-    fn test_max_ticks(aggregate: &TimelineAggregate<'_>, test_count: usize) -> Vec<u32> {
-        let mut max_ticks = vec![0; test_count];
-        for (tick_num, entries) in &aggregate.timeline {
-            for (test_idx, _, _) in entries {
-                max_ticks[*test_idx] = max_ticks[*test_idx].max(*tick_num);
-            }
-        }
-        max_ticks
-    }
-
     /// Run tests in parallel with merged timeline
     pub fn run_tests_parallel(
         &mut self,
         tests_with_offsets: &[(TestSpec, [i32; 3])],
         break_after_setup: bool,
-    ) -> Result<TestRunOutput> {
+    ) -> Result<Vec<TestResult>> {
+        let first = Self::validate_test_batch(tests_with_offsets)?;
+        self.bot.send_command_synced("tick freeze")?;
+        let mut original_gamerules = Vec::new();
+        let result = self
+            .configure_batch_world(first, &mut original_gamerules)
+            .and_then(|()| self.run_frozen_batch(tests_with_offsets, break_after_setup));
+
+        // Restore the server's rules before resuming ticks, even if a test action aborted the batch.
+        let mut restore = Ok(());
+        for (name, value) in original_gamerules.into_iter().rev() {
+            restore = restore.and(
+                self.bot
+                    .send_command_synced(&format!("gamerule {name} {value}")),
+            );
+        }
+        restore = restore.and(self.bot.send_command_synced("tick unfreeze"));
+        match (result, restore) {
+            (Ok(output), restored) => restored.map(|()| output),
+            (Err(error), Ok(())) => Err(error),
+            (Err(error), Err(restore_error)) => Err(error.context(format!(
+                "also failed to restore batch world: {restore_error}"
+            ))),
+        }
+    }
+
+    fn run_frozen_batch(
+        &mut self,
+        tests_with_offsets: &[(TestSpec, [i32; 3])],
+        break_after_setup: bool,
+    ) -> Result<Vec<TestResult>> {
         let verbose = self.verbose;
 
-        let first = Self::validate_test_batch(tests_with_offsets)?;
-
         if verbose {
-            println!(
-                "{} Running {} tests in parallel\n",
-                "→".blue().bold(),
-                tests_with_offsets.len()
-            );
+            if tests_with_offsets.len() == 1 {
+                println!(
+                    "{} Running {}\n",
+                    "→".blue().bold(),
+                    tests_with_offsets[0].0.name
+                );
+            } else {
+                println!(
+                    "{} Running {} tests in parallel\n",
+                    "→".blue().bold(),
+                    tests_with_offsets.len()
+                );
+            }
         }
 
         // Open the events writer if --emit-events was passed.
@@ -565,7 +617,6 @@ impl TestExecutor {
             println!();
         }
 
-        self.configure_batch_world(first)?;
         self.bot.park_at(layout_center)?;
         self.forceload_regions(tests_with_offsets, true)?;
 
@@ -604,15 +655,26 @@ impl TestExecutor {
         // Track results per test: (passed_assertions, failed_assertions)
         let mut test_results: Vec<(usize, usize)> = vec![(0, 0); tests_with_offsets.len()];
 
-        // Track first failure detail per test
-        let mut test_failures: Vec<Option<AssertFailure>> =
-            (0..tests_with_offsets.len()).map(|_| None).collect();
+        let mut results: Vec<_> = tests_with_offsets
+            .iter()
+            .map(|(test, offset)| {
+                let mut result = TestResult::new(test.name.clone()).with_offset(*offset);
+                result.minecraft_ids.clone_from(&test.minecraft_ids);
+                result
+            })
+            .collect();
 
         // Track which tests have been cleaned up
         let mut tests_cleaned: Vec<bool> = vec![false; tests_with_offsets.len()];
 
-        // Calculate max tick for each test
-        let test_max_ticks = Self::test_max_ticks(&aggregate, tests_with_offsets.len());
+        let mut test_max_ticks = vec![0_u32; tests_with_offsets.len()];
+        let mut remaining_actions = vec![0; tests_with_offsets.len()];
+        for (tick, entries) in &aggregate.timeline {
+            for (test_idx, _, _) in entries {
+                test_max_ticks[*test_idx] = test_max_ticks[*test_idx].max(*tick);
+                remaining_actions[*test_idx] += 1;
+            }
+        }
 
         let show_progress = !verbose && !self.quiet;
         let fail_fast = self.fail_fast;
@@ -629,10 +691,13 @@ impl TestExecutor {
                     let (test, _) = &tests_with_offsets[*test_idx];
                     let world = &mut worlds[*test_idx];
                     let player = &mut players[*test_idx];
+                    let result = &mut results[*test_idx];
+                    remaining_actions[*test_idx] -= 1;
 
                     match self.execute_action(world, player, current_tick, entry, *value_idx) {
                         Ok(ActionOutcome::AssertPassed) => {
                             test_results[*test_idx].0 += 1;
+                            result.add_assertion(AssertionResult::Success(current_tick));
                             if let Some(events) = self.events.as_mut()
                                 && let ActionType::Assert { checks } = &entry.action_type
                             {
@@ -653,45 +718,46 @@ impl TestExecutor {
                             }
                         }
                         Ok(ActionOutcome::Action) => {}
-                        Ok(ActionOutcome::AssertFailed(detail)) => {
+                        Ok(ActionOutcome::AssertFailed(details)) => {
                             test_results[*test_idx].1 += 1;
-                            if verbose {
-                                println!(
-                                    "    {} [{}] Tick {}: expected {}, got {}",
-                                    "✗".red().bold(),
-                                    test.name,
-                                    current_tick,
-                                    String::from(detail.expected()).green(),
-                                    String::from(detail.actual()).red()
-                                );
-                            }
-                            if let Some(events) = self.events.as_mut() {
-                                let expected: String = detail.expected().into();
-                                let actual: String = detail.actual().into();
-                                let AssertPosition::Coordinate { x, y, z } = detail.position()
-                                else {
-                                    anyhow::bail!(
-                                        "TODO: emit events for AssertPosition::Slot not yet implemented"
+                            for detail in details {
+                                if verbose {
+                                    println!(
+                                        "    {} [{}] Tick {}: expected {}, got {}",
+                                        "✗".red().bold(),
+                                        test.name,
+                                        current_tick,
+                                        String::from(detail.expected()).green(),
+                                        String::from(detail.actual()).red()
                                     );
-                                };
-                                events.emit_assert(
-                                    current_tick,
-                                    [x, y, z],
-                                    false,
-                                    Some(&expected),
-                                    Some(&actual),
-                                )?;
+                                }
+                                if let Some(events) = self.events.as_mut()
+                                    && let AssertPosition::Coordinate { x, y, z } =
+                                        detail.position()
+                                {
+                                    let expected: String = detail.expected().into();
+                                    let actual: String = detail.actual().into();
+                                    events.emit_assert(
+                                        current_tick,
+                                        [x, y, z],
+                                        false,
+                                        Some(&expected),
+                                        Some(&actual),
+                                    )?;
+                                }
+                                result.add_assertion(AssertionResult::Failure(detail));
                             }
-                            // Store first failure per test
-                            if test_failures[*test_idx].is_none() {
-                                test_failures[*test_idx] = Some(detail);
-                            }
+                            result.success = false;
                             if fail_fast {
                                 break;
                             }
                         }
                         Err(e) => {
                             test_results[*test_idx].1 += 1;
+                            result.success = false;
+                            result
+                                .failure_reason
+                                .get_or_insert_with(|| format!("Tick {current_tick} — {e:#}"));
                             if verbose {
                                 println!(
                                     "    {} [{}] Tick {}: {}",
@@ -822,50 +888,41 @@ impl TestExecutor {
             }
         }
 
-        // Release the chunks only after cleanup has completed, then resume time.
+        // Release the chunks only after cleanup has completed.
         self.forceload_regions(tests_with_offsets, false)?;
-        self.bot.send_command("tick unfreeze")?;
 
-        // Build results
-        let results: Vec<TestResult> = tests_with_offsets
-            .iter()
-            .enumerate()
-            .map(|(idx, (test, _))| {
+        for (idx, result) in results.iter_mut().enumerate() {
+            result.total_ticks = current_tick.min(test_max_ticks[idx]);
+            if result.success && remaining_actions[idx] > 0 {
+                result.skipped = true;
+                result.skip_reason = Some("Stopped by --fail-fast".to_owned());
+            }
+            if !result.success && result.failure_reason.is_none() {
+                result.failure_reason = Some(format!("{} assertions failed", test_results[idx].1));
+            }
+            if verbose {
                 let (passed, failed) = test_results[idx];
-                let success = failed == 0;
-
-                if verbose {
-                    println!();
-                    if success {
-                        println!(
-                            "  {} [{}] Test passed: {} assertions",
-                            "✓".green().bold(),
-                            test.name,
-                            passed
-                        );
-                    } else {
-                        println!(
-                            "  {} [{}] Test failed: {} passed, {} failed",
-                            "✗".red().bold(),
-                            test.name,
-                            passed,
-                            failed
-                        );
-                    }
-                }
-
-                if success {
-                    TestResult::new(test.name.clone())
+                let (symbol, status) = if result.skipped {
+                    ("→".yellow(), "skipped")
+                } else if result.success {
+                    ("✓".green(), "passed")
                 } else {
-                    TestResult::new(test.name.clone())
-                        .with_failure_reason(format!("{} assertions failed", failed))
-                }
-            })
-            .collect();
+                    ("✗".red(), "failed")
+                };
+                println!(
+                    "\n  {} [{}] Test {}: {} passed, {} failed",
+                    symbol.bold(),
+                    result.test_name,
+                    status,
+                    passed,
+                    failed
+                );
+            }
+        }
 
         // Send test results summary to chat
-        let total_passed = results.iter().filter(|r| r.success).count();
-        let total_failed = results.len() - total_passed;
+        let total_passed = results.iter().filter(|r| r.success && !r.skipped).count();
+        let total_failed = results.iter().filter(|r| !r.success).count();
         let summary = format!(
             "Tests complete: {}/{} passed, {} failed",
             total_passed,
@@ -876,27 +933,22 @@ impl TestExecutor {
 
         // Send individual test results to chat
         for result in &results {
-            let status = if result.success { "PASS" } else { "FAIL" };
+            let status = if result.skipped {
+                "SKIP"
+            } else if result.success {
+                "PASS"
+            } else {
+                "FAIL"
+            };
             let msg = format!("say [{}] {}", status, result.test_name);
             self.bot.send_command_synced(&msg)?;
         }
-
-        // Collect failure details
-        let failures: Vec<(String, AssertFailure)> = tests_with_offsets
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, (test, _))| {
-                test_failures[idx]
-                    .take()
-                    .map(|detail| (test.name.clone(), detail))
-            })
-            .collect();
 
         // A virtual player may have left the shared bot inside a test region. Park the
         // physical bot at the layout center after every run, including playerless runs.
         self.bot.park_at(layout_center)?;
 
-        Ok(TestRunOutput { results, failures })
+        Ok(results)
     }
 
     fn execute_action(

@@ -59,7 +59,7 @@ All tests include cleanup zones and pass successfully!
 - **Parallel capable** - Can run multiple bots (future feature)
 
 ### Compatibility
-- **Minecraft:** 1.21.10+
+- **Minecraft:** Java Edition 26.3
 - **Server:** Vanilla, Paper, Spigot (with online-mode=false)
 - **Platform:** Linux, macOS, Windows
 
